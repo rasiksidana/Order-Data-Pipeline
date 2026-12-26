@@ -1,0 +1,126 @@
+# The passwords here are for running on your own computer only.
+x-ingest: &ingest
+  build: ingest
+  image: order-pipeline-ingest
+  environment: &ingest-env
+    SHOP_URL: postgresql://pipeline:pipeline@shop-db:5432/quickcommerce
+    SHOP_ADMIN_URL: postgresql://postgres:postgres@shop-db:5432/quickcommerce
+    KAFKA_SERVERS: kafka:9092
+
+services:
+  # Stands in for the quick-commerce-orders database, with the same tables.
+  shop-db:
+    image: postgres:16-alpine
+    environment: { POSTGRES_PASSWORD: postgres, POSTGRES_DB: quickcommerce }
+    ports: ['127.0.0.1:5433:5432']
+    volumes: [./source:/docker-entrypoint-initdb.d:ro, shop-data:/var/lib/postgresql/data]
+    healthcheck: &pg-health
+      # Over TCP, because the first-time setup answers only on the socket.
+      test: [CMD-SHELL, pg_isready -h 127.0.0.1 -U postgres]
+      interval: 2s
+      retries: 30
+
+  warehouse:
+    image: postgres:16-alpine
+    environment: { POSTGRES_USER: warehouse, POSTGRES_PASSWORD: warehouse, POSTGRES_DB: warehouse }
+    ports: ['127.0.0.1:5434:5432']
+    volumes: [./warehouse/init.sql:/docker-entrypoint-initdb.d/init.sql:ro, warehouse-data:/var/lib/postgresql/data]
+    healthcheck: *pg-health
+
+  kafka:
+    image: apache/kafka:3.9.1
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: INTERNAL://:9092,OUTSIDE://:29092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,OUTSIDE://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,OUTSIDE:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'false'
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: -Xmx512m
+    ports: ['127.0.0.1:29092:29092']
+    volumes: [kafka-data:/var/lib/kafka/data]
+    healthcheck:
+      test: [CMD-SHELL, /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null]
+      interval: 5s
+      timeout: 15s
+      retries: 20
+
+  create-topic:
+    image: apache/kafka:3.9.1
+    command: >-
+      /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists
+      --topic order-events --partitions 3 --replication-factor 1
+    depends_on:
+      kafka: { condition: service_healthy }
+
+  # Fills an empty shop with 30 days of past orders, then stops.
+  past-orders:
+    <<: *ingest
+    command: python simulate.py backfill --orders ${PAST_ORDERS:-20000} --days 30 --if-empty
+    depends_on:
+      shop-db: { condition: service_healthy }
+
+  live-orders:
+    <<: *ingest
+    command: python simulate.py live --rate ${ORDERS_PER_SECOND:-1}
+    restart: on-failure
+    depends_on:
+      past-orders: { condition: service_completed_successfully }
+
+  relay:
+    <<: *ingest
+    command: python relay.py
+    restart: on-failure
+    depends_on:
+      past-orders: { condition: service_completed_successfully }
+      create-topic: { condition: service_completed_successfully }
+
+  spark:
+    build: streaming
+    image: order-pipeline-spark
+    environment: { KAFKA_SERVERS: 'kafka:9092', WAREHOUSE_HOST: warehouse }
+    restart: on-failure
+    volumes: [spark-checkpoints:/checkpoints]
+    depends_on:
+      create-topic: { condition: service_completed_successfully }
+      warehouse: { condition: service_healthy }
+
+  airflow:
+    build: { context: ., dockerfile: airflow/Dockerfile }
+    image: order-pipeline-airflow
+    environment:
+      SHOP_URL: postgresql://pipeline:pipeline@shop-db:5432/quickcommerce
+      WAREHOUSE_URL: postgresql://warehouse:warehouse@warehouse:5432/warehouse
+      WAREHOUSE_HOST: warehouse
+      WAREHOUSE_PORT: 5432
+      # No login page. The port is open to this computer only.
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: 'true'
+      AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'false'
+      AIRFLOW__API__WORKERS: 1
+    ports: ['127.0.0.1:8080:8080']
+    depends_on:
+      shop-db: { condition: service_healthy }
+      warehouse: { condition: service_healthy }
+
+  dashboard:
+    build: dashboard
+    image: order-pipeline-dashboard
+    environment:
+      WAREHOUSE_URL: postgresql://warehouse:warehouse@warehouse:5432/warehouse
+    ports: ['127.0.0.1:8501:8501']
+    depends_on:
+      warehouse: { condition: service_healthy }
+
+volumes:
+  shop-data:
+  warehouse-data:
+  kafka-data:
+  spark-checkpoints:

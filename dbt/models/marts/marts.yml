@@ -1,0 +1,85 @@
+version: 2
+
+models:
+  - name: dim_products
+    columns:
+      - name: product_id
+        data_tests: [unique, not_null]
+  - name: dim_stores
+    columns:
+      - name: store_id
+        data_tests: [unique, not_null]
+
+  - name: fct_orders
+    description: One row per order.
+    columns:
+      - name: order_id
+        data_tests: [unique, not_null]
+      - name: store_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments: { to: ref('dim_stores'), field: store_id }
+      - name: status
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [PENDING_PAYMENT, CONFIRMED, PACKING, OUT_FOR_DELIVERY, DELIVERED, CANCELLED, EXPIRED]
+      - name: total_inr
+        data_tests: [not_null]
+
+  - name: fct_order_items
+    description: One row per product in an order.
+    columns:
+      - name: order_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments: { to: ref('fct_orders'), field: order_id }
+      - name: product_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments: { to: ref('dim_products'), field: product_id }
+
+  - name: daily_store_sales
+    description: One row per store per day, in Indian time.
+    columns:
+      - name: order_date
+        data_tests: [not_null]
+
+unit_tests:
+  - name: order_follows_its_latest_status
+    description: Late payment news must not replace the order's status, and refunded orders earn nothing.
+    model: fct_orders
+    overrides:
+      macros: { is_incremental: false }
+    given:
+      - input: ref('stg_order_events')
+        format: sql
+        rows: |
+          SELECT * FROM (VALUES
+            -- delivered, with one failed payment on the way
+            (1, '00000000-0000-4000-8000-000000000001'::uuid, 'PENDING_PAYMENT', '2026-01-01 20:00+00'::timestamptz, 5000, true),
+            (2, '00000000-0000-4000-8000-000000000001'::uuid, 'PAYMENT_FAILED', '2026-01-01 20:01+00'::timestamptz, 5000, false),
+            (3, '00000000-0000-4000-8000-000000000001'::uuid, 'CONFIRMED', '2026-01-01 20:02+00'::timestamptz, 5000, true),
+            (4, '00000000-0000-4000-8000-000000000001'::uuid, 'DELIVERED', '2026-01-01 20:12+00'::timestamptz, 5000, true),
+            -- paid, cancelled, then refunded
+            (5, '00000000-0000-4000-8000-000000000002'::uuid, 'PENDING_PAYMENT', '2026-01-01 10:00+00'::timestamptz, 7000, true),
+            (6, '00000000-0000-4000-8000-000000000002'::uuid, 'CONFIRMED', '2026-01-01 10:01+00'::timestamptz, 7000, true),
+            (7, '00000000-0000-4000-8000-000000000002'::uuid, 'CANCELLED', '2026-01-01 10:02+00'::timestamptz, 7000, true),
+            (8, '00000000-0000-4000-8000-000000000002'::uuid, 'REFUNDED', '2026-01-01 10:03+00'::timestamptz, 7000, false),
+            -- expired, and the money came afterwards
+            (9, '00000000-0000-4000-8000-000000000003'::uuid, 'PENDING_PAYMENT', '2026-01-01 10:00+00'::timestamptz, 9000, true),
+            (10, '00000000-0000-4000-8000-000000000003'::uuid, 'EXPIRED', '2026-01-01 10:02+00'::timestamptz, 9000, true),
+            (11, '00000000-0000-4000-8000-000000000003'::uuid, 'REFUND_DUE', '2026-01-01 10:03+00'::timestamptz, 9000, false)
+          ) AS e (event_id, order_id, event_type, occurred_at, total_paise, changes_status)
+          CROSS JOIN (SELECT '00000000-0000-4000-8000-0000000000aa'::uuid AS user_id, 1 AS store_id,
+                             '2026-01-02 00:00+00'::timestamptz AS loaded_at) AS same
+    expect:
+      rows:
+        # 8 PM in UTC is already the next day in India.
+        - { order_id: 00000000-0000-4000-8000-000000000001, status: DELIVERED, failed_payments: 1, order_date: 2026-01-02, order_hour: 1, revenue_inr: 50.00, minutes_to_deliver: 12.00 }
+        - { order_id: 00000000-0000-4000-8000-000000000002, status: CANCELLED, failed_payments: 0, order_date: 2026-01-01, order_hour: 15, revenue_inr: 0.00, minutes_to_deliver: null }
+        - { order_id: 00000000-0000-4000-8000-000000000003, status: EXPIRED, failed_payments: 0, order_date: 2026-01-01, order_hour: 15, revenue_inr: 0.00, minutes_to_deliver: null }

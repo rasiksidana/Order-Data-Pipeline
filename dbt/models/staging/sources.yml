@@ -1,0 +1,10 @@
+version: 2
+
+sources:
+  - name: raw
+    schema: raw
+    tables:
+      - name: order_events
+        description: Every valid order event, once, as Spark loaded it.
+      - name: products
+      - name: stores
